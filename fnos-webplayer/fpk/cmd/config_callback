@@ -1,0 +1,5 @@
+#!/bin/bash
+
+### No config wizard fields; nothing to apply.
+
+exit 0

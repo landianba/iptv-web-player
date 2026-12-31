@@ -1,0 +1,990 @@
+import type { PlayerConfig } from "../config";
+import TSDemuxer, { type TSProbeResult } from "../demux/ts-demuxer";
+import type { TrackMetadata } from "../demux/types";
+import { type DemuxErrorDetail, type LoaderErrorDetail, PlayerErrors } from "../errors";
+import {
+  containsMoov,
+  getSegmentStartTime,
+  type InitSegmentTrackInfo,
+  parseInitSegment,
+  probeFmp4,
+  splitInitFromSegment,
+} from "../hls/fmp4";
+import { type HlsInfo, HlsRequestError, HlsSource } from "../hls/hls-source";
+import FetchLoader, { type LoaderErrorInfo, REFERRER_POLICY } from "../io/fetch-loader";
+import { identifyAudioCodec, identifyVideoCodec } from "../media-codecs";
+import MP4Remuxer, { type InitSegment, type MediaSegment } from "../remux/mp4-remuxer";
+import { inferSourceMode, type SourceMode } from "../source-mode";
+import { Mp2Transcoder } from "../transcode/mp2-transcoder";
+import type { PlayerDynamicRange, PlayerMediaInfo, PlayerSegment } from "../types";
+import { concatBytes } from "../utils/bytes";
+import Log from "../utils/logger";
+import {
+  ContinuousLiveSegmentSource,
+  type SegmentMeta,
+  type SegmentSource,
+  StaticSegmentSource,
+} from "./segment-source";
+
+interface PipelineCallbacks {
+  onInitSegment: (type: "audio" | "video", segment: InitSegment) => void;
+  onMediaSegment: (type: "audio" | "video", segment: MediaSegment) => void;
+  onLoadingComplete: () => void;
+  onIOError: (type: LoaderErrorDetail, info: LoaderErrorInfo) => void;
+  onDemuxError: (type: DemuxErrorDetail, info: string, track?: { track: "audio" | "video"; codec: string }) => void;
+  onHlsInfo: (info: HlsInfo) => void;
+  onMediaInfo: (info: PlayerMediaInfo) => void;
+}
+
+interface HeldOutput {
+  /** Belongs to the transcoded audio track, which is dropped if the transcoder cannot be loaded. */
+  transcoded: boolean;
+  emit: () => void;
+}
+
+interface TranscoderLoad {
+  /** Resolves once the transcoder is usable, has failed to load or is no longer wanted. */
+  settled: Promise<void>;
+  cancel: () => void;
+}
+
+class LoadError extends Error {
+  constructor(
+    public errorType: LoaderErrorDetail,
+    public info: LoaderErrorInfo,
+  ) {
+    super(info.msg);
+  }
+}
+
+/** Sentinel rejection value for intentionally cancelled segment loads. */
+const CANCELLED = Symbol("cancelled");
+const PCR_TIMESCALE = 90000;
+/** 33-bit MPEG-TS timestamp wrap, in milliseconds. */
+const TS_TIMESTAMP_WRAP_MS = 0x200000000 / 90;
+/** Max DTS distance for an HLS discontinuity to still count as the same timeline. */
+const HLS_DISCONTINUITY_CONTINUITY_TOLERANCE_MS = 200;
+/** Audio trailing HLS video by more than a typical segment is missing (see `maxAudioLagMs`). */
+const HLS_MAX_AUDIO_LAG_MS = 10_000;
+/** Output, including video, is held back while the transcoder loads. */
+const TRANSCODER_LOAD_TIMEOUT_MS = 10_000;
+const BITRATE_MEDIA_WINDOW_MS = 5000;
+const BITRATE_STABLE_AFTER_MS = 500;
+const BITRATE_UPDATE_INTERVAL_MS = 1000;
+const BITRATE_MINIMUM_SAMPLES = 2;
+const SEGMENT_BITRATE_SAMPLE_COUNT = 5;
+
+type MediaInfoVideo = NonNullable<PlayerMediaInfo["video"]>;
+type MediaInfoAudio = NonNullable<PlayerMediaInfo["audio"]>;
+
+function mergeDefinedProperties<T extends object>(current: T | undefined, update: T): T {
+  const merged = { ...(current ?? {}) } as Record<string, unknown>;
+  for (const [property, value] of Object.entries(update)) {
+    if (value !== undefined) {
+      merged[property] = value;
+    }
+  }
+  return merged as T;
+}
+
+function dynamicRangeFromTransfer(transferCharacteristics: unknown): PlayerDynamicRange | undefined {
+  if (transferCharacteristics === 16) return "hdr10";
+  if (transferCharacteristics === 18) return "hlg";
+  if ([1, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17].includes(transferCharacteristics as number)) {
+    return "sdr";
+  }
+  return undefined;
+}
+
+function dynamicRangeFromHlsVideoRange(videoRange: string | undefined): PlayerDynamicRange | undefined {
+  switch (videoRange?.toUpperCase()) {
+    case "PQ":
+      return "hdr10";
+    case "HLG":
+      return "hlg";
+    case "SDR":
+      return "sdr";
+    default:
+      return undefined;
+  }
+}
+
+/** Copy a Uint8Array view into a standalone (transferable) ArrayBuffer. */
+function toArrayBuffer(view: Uint8Array): ArrayBuffer {
+  if (view.byteOffset === 0 && view.byteLength === view.buffer.byteLength) {
+    return view.buffer as ArrayBuffer;
+  }
+  return view.slice().buffer as ArrayBuffer;
+}
+
+/** Returns how many bytes were consumed. */
+type InputParser = (data: Uint8Array, byteStart: number) => number;
+
+class Pipeline {
+  private readonly TAG = "Pipeline";
+
+  private _config: PlayerConfig;
+  private _callbacks: PipelineCallbacks;
+
+  private _initialSegments: PlayerSegment[];
+
+  /** Increments to invalidate the currently running load loop. */
+  private _runId = 0;
+
+  private _source: SegmentSource | null = null;
+  private _hlsSource: HlsSource | null = null;
+  private _sourceMode: SourceMode = "static-ts-list";
+
+  private _demuxer: TSDemuxer | null = null;
+  private _remuxer: MP4Remuxer | null = null;
+  private _ioctl: FetchLoader | null = null;
+  /** Parser for the current input; null until its format is known. */
+  private _parseInput: InputParser | null = null;
+  /** Settles the in-flight segment load promise (so a cancelled loop can exit). */
+  private _cancelLoad: (() => void) | null = null;
+
+  private _paused = false;
+  /** Off while a live stream has little media buffered: it would delay or stall playback. */
+  private _mediaBatching = true;
+  private _resumeGate: (() => void) | null = null;
+  /** dts offset (ms) to apply when the remuxer is next created (HLS discontinuity / seek). */
+  private _pendingDtsOffsetMs = 0;
+  /** Segment start (s) of a mid-session HLS-TS discontinuity whose reset waits for the first chunk's timestamps. */
+  private _deferredDiscontinuityStart: number | null = null;
+
+  // --- fMP4 passthrough state ---
+  private _fmp4Mode = false;
+  private _fmp4InitSent = false;
+  private _fmp4Chunks: Uint8Array[] = [];
+  private _lastInitUrl: string | null = null;
+  private _fmp4Timescales = new Map<number, number>();
+  private _fmp4TimestampOffsetWarningLogged = false;
+
+  // --- player-facing media metadata ---
+  private _mediaInfo: PlayerMediaInfo = {};
+  private _serializedMediaInfo = "{}";
+  private _hasActualVideoInfo = false;
+  private _hasActualAudioInfo = false;
+  private _advertisedBitrate: number | undefined;
+  private _lastHlsInfo: HlsInfo | undefined;
+  private _tsBitrateSamples: Array<{ pcrBase: number; bytePosition: number }> = [];
+  private _segmentBitrateSamples: number[] = [];
+  private _currentSegmentBytes = 0;
+  private _lastBitrateUpdatePcr = 0;
+  private _measuredBitrateStable = false;
+
+  // --- MP2 transcoding ---
+  private _transcoder: Mp2Transcoder | null = null;
+  /** Pending load of the transcoder for the current stream. */
+  private _transcoderLoad: TranscoderLoad | null = null;
+  private _transcoderFailed = false;
+  /** Whether the current audio of the current stream is MP2. */
+  private _needsTranscoder = false;
+  /**
+   * Output held back while the transcoder loads, so that the audio track is
+   * only created when there will be audio for it.
+   */
+  private _heldOutput: HeldOutput[] | null = null;
+
+  constructor(segments: PlayerSegment[], config: PlayerConfig, callbacks: PipelineCallbacks) {
+    this._callbacks = callbacks;
+    this._config = config;
+    this._initialSegments = segments;
+  }
+
+  start(): void {
+    this.loadSegments(this._initialSegments);
+  }
+
+  loadSegments(segments: PlayerSegment[]): void {
+    this._runId++;
+    this._teardown();
+    this._resetMediaInfo();
+    this._transcoderFailed = false;
+
+    const firstSegment = segments[0];
+    if (!firstSegment) return;
+    this._sourceMode = inferSourceMode(segments);
+    this._mediaBatching = this._sourceMode !== "continuous-live-ts";
+
+    if (this._sourceMode === "hls") {
+      // Fast path: known playlist URL, skip the content-type detection round-trip
+      this._startHls(firstSegment.url);
+      return;
+    }
+    this._source =
+      this._sourceMode === "continuous-live-ts"
+        ? new ContinuousLiveSegmentSource(firstSegment)
+        : new StaticSegmentSource(segments);
+    void this._run(this._runId);
+  }
+
+  pause(): void {
+    this._paused = true;
+    // Continuous live TS streams pause mid-fetch and resume with a fresh request.
+    if (this._sourceMode === "continuous-live-ts") {
+      this._ioctl?.pause();
+    }
+  }
+
+  resume(): void {
+    this._paused = false;
+    if (this._sourceMode === "continuous-live-ts") {
+      this._ioctl?.resume();
+    }
+    this._resumeGate?.();
+    this._resumeGate = null;
+  }
+
+  setMediaBatching(enabled: boolean): void {
+    this._mediaBatching = enabled;
+    this._remuxer?.setMediaBatching(enabled);
+  }
+
+  destroy(): void {
+    this._runId++;
+    this._teardown();
+    this._transcoder?.destroy();
+    this._transcoder = null;
+  }
+
+  // ---- Private methods ----
+
+  private _publishMediaInfo(nextMediaInfo: PlayerMediaInfo): void {
+    const serialized = JSON.stringify(nextMediaInfo);
+    if (serialized === this._serializedMediaInfo) return;
+
+    this._mediaInfo = nextMediaInfo;
+    this._serializedMediaInfo = serialized;
+    this._callbacks.onMediaInfo({
+      ...nextMediaInfo,
+      video: nextMediaInfo.video ? { ...nextMediaInfo.video } : undefined,
+      audio: nextMediaInfo.audio ? { ...nextMediaInfo.audio } : undefined,
+      bitrate: nextMediaInfo.bitrate ? { ...nextMediaInfo.bitrate } : undefined,
+    });
+  }
+
+  private _mergeMediaInfo(update: PlayerMediaInfo): void {
+    this._publishMediaInfo({
+      ...this._mediaInfo,
+      video: update.video
+        ? mergeDefinedProperties(this._mediaInfo.video, update.video as MediaInfoVideo)
+        : this._mediaInfo.video,
+      audio: update.audio
+        ? mergeDefinedProperties(this._mediaInfo.audio, update.audio as MediaInfoAudio)
+        : this._mediaInfo.audio,
+      bitrate: update.bitrate ?? this._mediaInfo.bitrate,
+    });
+  }
+
+  private _replaceBitrate(bitrate: PlayerMediaInfo["bitrate"]): void {
+    const nextMediaInfo = { ...this._mediaInfo };
+    if (bitrate) {
+      nextMediaInfo.bitrate = bitrate;
+    } else {
+      delete nextMediaInfo.bitrate;
+    }
+    this._publishMediaInfo(nextMediaInfo);
+  }
+
+  private _resetMediaInfo(): void {
+    this._mediaInfo = {};
+    this._serializedMediaInfo = "{}";
+    this._hasActualVideoInfo = false;
+    this._hasActualAudioInfo = false;
+    this._advertisedBitrate = undefined;
+    this._lastHlsInfo = undefined;
+    this._clearBitrateSamples();
+    // A new generation must clear the previous stream's badges immediately.
+    this._callbacks.onMediaInfo({});
+  }
+
+  private _clearBitrateSamples(): void {
+    this._tsBitrateSamples = [];
+    this._segmentBitrateSamples = [];
+    this._currentSegmentBytes = 0;
+    this._lastBitrateUpdatePcr = 0;
+    this._measuredBitrateStable = false;
+  }
+
+  private _resetBitrateMeasurement(): void {
+    this._clearBitrateSamples();
+    this._replaceBitrate(
+      this._advertisedBitrate ? { bitsPerSecond: this._advertisedBitrate, source: "advertised" } : undefined,
+    );
+  }
+
+  private _resetPeriodMediaInfo(): void {
+    this._hasActualVideoInfo = false;
+    this._hasActualAudioInfo = false;
+    this._publishMediaInfo(this._mediaInfo.bitrate ? { bitrate: { ...this._mediaInfo.bitrate } } : {});
+    if (this._lastHlsInfo) {
+      this._applyHlsInfo(this._lastHlsInfo);
+    }
+  }
+
+  private _recordTsPcr(pcrBase: number, bytePosition: number, discontinuity: boolean): void {
+    if (this._sourceMode === "hls" || !Number.isFinite(pcrBase) || !Number.isFinite(bytePosition)) return;
+
+    const previousSample = this._tsBitrateSamples.at(-1);
+    if (
+      discontinuity ||
+      (previousSample !== undefined &&
+        (pcrBase <= previousSample.pcrBase || bytePosition <= previousSample.bytePosition))
+    ) {
+      this._tsBitrateSamples = [];
+      this._lastBitrateUpdatePcr = 0;
+    }
+
+    this._tsBitrateSamples.push({ pcrBase, bytePosition });
+    const windowStart = pcrBase - (BITRATE_MEDIA_WINDOW_MS * PCR_TIMESCALE) / 1000;
+    while (this._tsBitrateSamples.length > 1 && this._tsBitrateSamples[1].pcrBase <= windowStart) {
+      this._tsBitrateSamples.shift();
+    }
+
+    const firstSample = this._tsBitrateSamples[0];
+    const lastSample = this._tsBitrateSamples.at(-1);
+    if (!firstSample || !lastSample) return;
+    const elapsedPcr = lastSample.pcrBase - firstSample.pcrBase;
+    const elapsedMediaMilliseconds = (elapsedPcr * 1000) / PCR_TIMESCALE;
+    const estimateStable =
+      elapsedMediaMilliseconds >= BITRATE_STABLE_AFTER_MS && this._tsBitrateSamples.length >= BITRATE_MINIMUM_SAMPLES;
+    const updateTooSoon =
+      this._lastBitrateUpdatePcr > 0 &&
+      ((pcrBase - this._lastBitrateUpdatePcr) * 1000) / PCR_TIMESCALE < BITRATE_UPDATE_INTERVAL_MS;
+    if (!estimateStable || updateTooSoon) return;
+
+    const totalBytes = lastSample.bytePosition - firstSample.bytePosition;
+    // PCR advances with the media timeline, so server-side delivery bursts do
+    // not inflate this transport-stream bitrate as wall-clock sampling would.
+    const bitsPerSecond = Math.round((totalBytes * 8 * PCR_TIMESCALE) / elapsedPcr / 1000) * 1000;
+    if (!Number.isFinite(bitsPerSecond) || bitsPerSecond <= 0) return;
+
+    this._lastBitrateUpdatePcr = pcrBase;
+    this._measuredBitrateStable = true;
+    this._replaceBitrate({ bitsPerSecond, source: "measured" });
+  }
+
+  private _publishSegmentBitrate(durationSeconds: number): void {
+    if (durationSeconds <= 0 || this._currentSegmentBytes <= 0) return;
+
+    const sampleBitsPerSecond = (this._currentSegmentBytes * 8) / durationSeconds;
+    if (!Number.isFinite(sampleBitsPerSecond) || sampleBitsPerSecond <= 0) return;
+
+    this._segmentBitrateSamples.push(sampleBitsPerSecond);
+    if (this._segmentBitrateSamples.length > SEGMENT_BITRATE_SAMPLE_COUNT) {
+      this._segmentBitrateSamples.shift();
+    }
+    const averageBitsPerSecond =
+      this._segmentBitrateSamples.reduce((sum, bitsPerSecond) => sum + bitsPerSecond, 0) /
+      this._segmentBitrateSamples.length;
+    const roundedBitsPerSecond = Math.round(averageBitsPerSecond / 1000) * 1000;
+    if (!Number.isFinite(roundedBitsPerSecond) || roundedBitsPerSecond <= 0) return;
+
+    this._measuredBitrateStable = true;
+    this._replaceBitrate({ bitsPerSecond: roundedBitsPerSecond, source: "measured" });
+  }
+
+  private _applyHlsInfo(info: HlsInfo): void {
+    const codecHints =
+      info.codecs
+        ?.split(",")
+        .map((codec) => codec.trim())
+        .filter(Boolean) ?? [];
+    const videoCodec = codecHints.find((codec) => identifyVideoCodec(codec) !== undefined);
+    const audioCodec = codecHints.find((codec) => identifyAudioCodec(codec) !== undefined);
+
+    const update: PlayerMediaInfo = {};
+    if (!this._hasActualVideoInfo) {
+      const videoHints: MediaInfoVideo = {
+        codec: videoCodec,
+        width: info.resolution?.width,
+        height: info.resolution?.height,
+        frameRate: info.frameRate,
+        dynamicRange: dynamicRangeFromHlsVideoRange(info.videoRange),
+      };
+      if (Object.values(videoHints).some((value) => value !== undefined)) {
+        update.video = videoHints;
+      }
+    }
+    if (!this._hasActualAudioInfo && audioCodec) {
+      update.audio = { codec: audioCodec };
+    }
+
+    const advertisedBitrate = info.averageBandwidth ?? info.bandwidth;
+    if (advertisedBitrate && advertisedBitrate > 0) {
+      this._advertisedBitrate = advertisedBitrate;
+      if (!this._measuredBitrateStable) {
+        update.bitrate = { bitsPerSecond: advertisedBitrate, source: "advertised" };
+      }
+    }
+    this._mergeMediaInfo(update);
+  }
+
+  private _handleTsTrackMetadata(metadata: TrackMetadata): void {
+    if (metadata.type === "video") {
+      this._hasActualVideoInfo = true;
+      this._mergeMediaInfo({
+        video: {
+          codec: metadata.codec,
+          width: metadata.presentWidth,
+          height: metadata.presentHeight,
+          scanType: metadata.mayBeInterlaced ? "interlaced" : "progressive",
+          frameRate: metadata.frameRate || undefined,
+          dynamicRange: dynamicRangeFromTransfer(metadata.transferCharacteristics),
+        },
+      });
+    } else {
+      this._hasActualAudioInfo = true;
+      this._mergeMediaInfo({ audio: { codec: metadata.originalCodec, channelCount: metadata.channelCount } });
+    }
+  }
+
+  private _handleFmp4TrackMetadata(track: InitSegmentTrackInfo): void {
+    if (track.type === "video") {
+      this._hasActualVideoInfo = true;
+      this._mergeMediaInfo({
+        video: {
+          codec: track.codec,
+          width: track.width,
+          height: track.height,
+          scanType: track.scanType,
+          fieldOrder: track.fieldOrder,
+          dynamicRange: dynamicRangeFromTransfer(track.transferCharacteristics),
+        },
+      });
+    } else {
+      this._hasActualAudioInfo = true;
+      this._mergeMediaInfo({ audio: { codec: track.codec, channelCount: track.channelCount } });
+    }
+  }
+
+  private _startHls(url: string, preloaded?: { text: string; url: string }): void {
+    this._sourceMode = "hls";
+    this._mediaBatching = true;
+    const hls = new HlsSource(url, preloaded);
+    hls.onInfo = (info) => {
+      this._callbacks.onHlsInfo(info);
+      this._lastHlsInfo = info;
+      this._applyHlsInfo(info);
+    };
+    this._hlsSource = hls;
+    this._source = hls;
+    void this._run(this._runId);
+  }
+
+  /** Stop all loading and demux/remux state, keeping the worker reusable. */
+  private _teardown(): void {
+    this._abortCurrentLoad();
+    this._source?.destroy();
+    this._source = null;
+    this._hlsSource = null;
+    this._destroyTransmux();
+    this._transcoderLoad?.cancel();
+    this._transcoderLoad = null;
+    this._heldOutput = null;
+    this._needsTranscoder = false;
+    this._pendingDtsOffsetMs = 0;
+    this._deferredDiscontinuityStart = null;
+    this._fmp4Mode = false;
+    this._fmp4InitSent = false;
+    this._fmp4Chunks = [];
+    this._lastInitUrl = null;
+    this._fmp4Timescales = new Map();
+    this._fmp4TimestampOffsetWarningLogged = false;
+    this._paused = false;
+    this._sourceMode = "static-ts-list";
+    this._resumeGate?.();
+    this._resumeGate = null;
+  }
+
+  private _abortCurrentLoad(): void {
+    if (this._ioctl) {
+      this._ioctl.destroy();
+      this._ioctl = null;
+    }
+    this._cancelLoad?.();
+    this._cancelLoad = null;
+  }
+
+  /** Block until unpaused or this run is superseded (seek / reload). */
+  private async _waitIfPaused(runId: number): Promise<boolean> {
+    while (this._paused && this._runId === runId) {
+      await new Promise<void>((resolve) => {
+        this._resumeGate = resolve;
+      });
+    }
+    return this._runId === runId;
+  }
+
+  // ---- Load loop ----
+
+  private async _run(runId: number): Promise<void> {
+    const source = this._source;
+    if (!source) return;
+
+    while (this._runId === runId) {
+      if (!(await this._waitIfPaused(runId))) return;
+
+      let meta: SegmentMeta | null;
+      try {
+        meta = await source.next();
+      } catch (e) {
+        if (this._runId === runId) {
+          const error = e as Error;
+          Log.e(this.TAG, `Segment source failed: ${error.message}`);
+          if (e instanceof HlsRequestError) {
+            this._callbacks.onIOError(
+              e.code !== undefined ? PlayerErrors.HTTP_STATUS_CODE_INVALID : PlayerErrors.REQUEST_FAILED,
+              {
+                code: e.code ?? -1,
+                msg: e.statusText || e.message,
+                url: e.url,
+              },
+            );
+          } else {
+            this._callbacks.onIOError(PlayerErrors.EXCEPTION, { code: -1, msg: error.message });
+          }
+        }
+        return;
+      }
+      if (this._runId !== runId) return;
+
+      if (!meta) {
+        this._demuxer?.flushSegmentBoundary();
+        this._remuxer?.flushStashedSamples();
+        this._remuxer?.finishTranscodedAudio();
+        this._callbacks.onLoadingComplete();
+        return;
+      }
+
+      try {
+        if (meta.resetRemuxer) {
+          const initSegmentChanged = meta.initUrl !== undefined && meta.initUrl !== this._lastInitUrl;
+          if (this._hlsSource && !this._fmp4Mode && !meta.initUrl && this._demuxer && this._remuxer) {
+            // EXT-X-DISCONTINUITY between TS segments: many packagers tag
+            // boundaries whose timestamps are actually continuous. Decide from
+            // the first chunk instead of re-anchoring unconditionally.
+            this._deferredDiscontinuityStart = meta.start;
+          } else {
+            this._resetTransmux(meta.start, !this._fmp4Mode || initSegmentChanged);
+          }
+        }
+        if (meta.initUrl && meta.initUrl !== this._lastInitUrl) {
+          if (!(await this._waitIfPaused(runId))) return;
+          await this._loadFmp4Init(meta.initUrl, runId);
+          if (this._runId !== runId) return;
+          this._lastInitUrl = meta.initUrl;
+        }
+        if (!(await this._waitIfPaused(runId))) return;
+        this._currentSegmentBytes = 0;
+        await this._loadSegment(meta);
+        // Audio of this segment may still be waiting for the transcoder.
+        await this._transcoderLoad?.settled;
+        if (this._runId !== runId) return;
+        if (this._sourceMode === "hls" || this._fmp4Mode) {
+          this._publishSegmentBitrate(meta.duration);
+        }
+
+        if (this._fmp4Mode) {
+          this._flushFmp4Segment(meta);
+        } else if (this._hlsSource) {
+          // Keep each HLS TS input segment as a hard batching boundary. Codec
+          // metadata remains reusable, but all complete media samples must be
+          // emitted before loading the next playlist segment.
+          this._demuxer?.flushPendingPESPackets();
+          this._demuxer?.flushSegmentBoundary();
+          this._remuxer?.flushStashedSamples();
+        } else {
+          this._finishTsInputBoundary();
+        }
+      } catch (e) {
+        if (this._runId !== runId || e === CANCELLED) return;
+        if (e instanceof LoadError) {
+          Log.e(this.TAG, `IOException: type = ${e.errorType}, code = ${e.info.code}, msg = ${e.info.msg}`);
+          this._callbacks.onIOError(e.errorType, e.info);
+        } else {
+          Log.e(this.TAG, `Segment load failed: ${(e as Error).message}`);
+          this._callbacks.onIOError(PlayerErrors.EXCEPTION, { code: -1, msg: (e as Error).message });
+        }
+        return;
+      }
+    }
+  }
+
+  private _destroyTransmux(): void {
+    this._demuxer?.destroy();
+    this._demuxer = null;
+    this._remuxer?.destroy();
+    this._remuxer = null;
+  }
+
+  /** Destroy demuxer + remuxer so the next segment re-anchors the output timeline at `startSeconds`. */
+  private _resetTransmux(startSeconds: number, resetPeriodMediaInfo: boolean): void {
+    this._resetBitrateMeasurement();
+    if (resetPeriodMediaInfo) {
+      this._resetPeriodMediaInfo();
+    }
+    this._destroyTransmux();
+    this._pendingDtsOffsetMs = startSeconds * 1000;
+  }
+
+  private _shouldAnchorSegment(meta: SegmentMeta): boolean {
+    // A deferred HLS discontinuity that turned out continuous keeps the existing remuxer.
+    if (meta.resetRemuxer && this._hlsSource && this._demuxer && this._remuxer) {
+      return false;
+    }
+    return meta.resetRemuxer || !this._hlsSource;
+  }
+
+  private _finishTsInputBoundary(): void {
+    // Flush stashed samples at every TS segment boundary so the next segment's first
+    // remux batch is not mixed with the previous segment's tail.
+    this._demuxer?.flushPendingVideoField();
+    this._demuxer?.flushSegmentBoundary();
+    this._remuxer?.flushStashedSamples();
+    this._remuxer?.resetTranscodedAudioInput();
+  }
+
+  private _prepareContinuousLiveTsRestart(): void {
+    this._finishTsInputBoundary();
+    // The reconnected stream joins mid-GOP: references from before the gap are gone.
+    this._remuxer?.requireVideoRandomAccess();
+    this._fmp4Mode = false;
+    this._fmp4Chunks = [];
+    this._parseInput = null;
+  }
+
+  private _loadSegment(meta: SegmentMeta): Promise<void> {
+    const ioctl = new FetchLoader(meta.url);
+    this._ioctl = ioctl;
+    this._parseInput = null;
+
+    return new Promise<void>((resolve, reject) => {
+      this._cancelLoad = () => reject(CANCELLED);
+
+      ioctl.onError = (type, info) => reject(new LoadError(type, info));
+      ioctl.onRestarted = () => this._prepareContinuousLiveTsRestart();
+      ioctl.onComplete = () => resolve();
+      ioctl.onHLSDetected = (text, url) => {
+        // Playlist served from a non-.m3u8 URL: switch the pipeline to the HLS source,
+        // reusing the playlist content we already downloaded
+        this._runId++;
+        reject(CANCELLED);
+        this._startHls(meta.url, { text, url });
+      };
+      ioctl.onDataArrival = (data, byteStart) => {
+        this._currentSegmentBytes += data.byteLength;
+        this._parseInput ??= this._detectInput(meta, data);
+        return this._parseInput?.(data, byteStart) ?? 0;
+      };
+      ioctl.open();
+    }).finally(() => {
+      ioctl.destroy();
+      if (this._ioctl === ioctl) {
+        this._ioctl = null;
+        this._cancelLoad = null;
+      }
+    });
+  }
+
+  /** Choose the parser for the container format of a new input, or null if it is not known yet. */
+  private _detectInput(meta: SegmentMeta, data: Uint8Array): InputParser | null {
+    const bufferFmp4 = (chunk: Uint8Array) => {
+      this._fmp4Chunks.push(chunk);
+      return chunk.byteLength;
+    };
+    if (this._fmp4Mode) {
+      return bufferFmp4;
+    }
+
+    const probeData = TSDemuxer.probe(data);
+    if (probeData.match) {
+      this._resolveDeferredDiscontinuity(data, probeData);
+      const demuxer = this._setupTSDemuxerRemuxer(probeData, meta);
+      return (chunk, byteStart) => demuxer.parseChunks(chunk, byteStart);
+    }
+    if (probeFmp4(data)) {
+      this._fmp4Mode = true;
+      return bufferFmp4;
+    }
+    if (!probeData.needMoreData) {
+      Log.e(this.TAG, "Unsupported media type (neither MPEG-TS nor fMP4)");
+      Promise.resolve().then(() => this._abortCurrentLoad());
+      this._callbacks.onDemuxError(PlayerErrors.FORMAT_UNSUPPORTED, "Unsupported media type!");
+    }
+    return null;
+  }
+
+  // ---- MPEG-TS path ----
+
+  /** Keep the output timeline across a tagged discontinuity whose DTS continues the previous segment. */
+  private _resolveDeferredDiscontinuity(data: Uint8Array, probeData: TSProbeResult): void {
+    const start = this._deferredDiscontinuityStart;
+    if (start === null) {
+      return;
+    }
+    this._deferredDiscontinuityStart = null;
+    const firstDts = TSDemuxer.peekFirstVideoDts(data, probeData);
+    const expectedDts = this._remuxer?.getVideoUpstreamEndDts();
+    if (firstDts !== undefined && expectedDts !== undefined) {
+      const wrapped = (((firstDts - expectedDts) % TS_TIMESTAMP_WRAP_MS) + TS_TIMESTAMP_WRAP_MS) % TS_TIMESTAMP_WRAP_MS;
+      const distance = Math.min(wrapped, TS_TIMESTAMP_WRAP_MS - wrapped);
+      if (distance <= HLS_DISCONTINUITY_CONTINUITY_TOLERANCE_MS) {
+        Log.v(this.TAG, `HLS discontinuity with continuous timestamps (${Math.round(distance)}ms); keeping timeline`);
+        return;
+      }
+    }
+    this._resetTransmux(start, true);
+  }
+
+  private _setupTSDemuxerRemuxer(probeData: TSProbeResult, meta: SegmentMeta): TSDemuxer {
+    const shouldAnchor = this._shouldAnchorSegment(meta);
+    const isHls = this._hlsSource !== null;
+    if (this._demuxer && this._remuxer && !(isHls && shouldAnchor)) {
+      this._demuxer.resetSegmentBoundary(probeData, { resetAudioParserState: !isHls });
+      this._remuxer.setTsSegmentContinuityNormalization(!isHls);
+      return this._demuxer;
+    }
+
+    this._demuxer?.destroy();
+    const demuxer = new TSDemuxer(probeData, {
+      waitForInitialVideoKeyframe: shouldAnchor || !this._demuxer || !this._remuxer,
+    });
+    this._demuxer = demuxer;
+
+    if (!this._remuxer) {
+      // Segments may interleave audio loosely, but never beyond their own duration.
+      this._remuxer = new MP4Remuxer({ maxAudioLagMs: this._hlsSource ? HLS_MAX_AUDIO_LAG_MS : undefined });
+      this._remuxer.setMediaBatching(this._mediaBatching);
+      if (this._transcoder) {
+        this._remuxer.setAudioTranscoder(this._transcoder);
+      }
+      if (this._pendingDtsOffsetMs !== 0) {
+        this._remuxer.setDtsBaseOffset(this._pendingDtsOffsetMs);
+        this._pendingDtsOffsetMs = 0;
+      }
+    }
+    this._remuxer.setTsSegmentContinuityNormalization(false);
+
+    demuxer.onTrackDiscontinuity = (track) => {
+      if (track === "video") {
+        this._remuxer?.flushStashedSamples();
+        this._remuxer?.insertDiscontinuity();
+      } else {
+        this._remuxer?.insertAudioDiscontinuity();
+      }
+    };
+    demuxer.onPcr = (pcrBase, bytePosition, discontinuity) => {
+      this._recordTsPcr(pcrBase, bytePosition, discontinuity);
+    };
+    demuxer.onFieldOrder = (fieldOrder) => {
+      Log.i(this.TAG, `Interlaced field order: ${fieldOrder}`);
+      this._mergeMediaInfo({ video: { fieldOrder } });
+    };
+
+    const mp2WasmUrl = this._config.wasmDecoders.mp2;
+    if (mp2WasmUrl) {
+      demuxer.onRawAudioData = (payload) => {
+        if (!this._transcoderFailed) {
+          this._remuxer?.pushMp2Payload(payload.data, payload.pts);
+        }
+      };
+    }
+
+    const remuxer = this._remuxer;
+    demuxer.onDataAvailable = (audioTrack, videoTrack, force) => remuxer.remux(audioTrack, videoTrack, force);
+    demuxer.onTrackMetadata = (type, metadata) => {
+      this._handleTsTrackMetadata(metadata);
+      if (mp2WasmUrl && type === "audio") {
+        this._needsTranscoder = metadata.codec === "mp2";
+        if (this._needsTranscoder) {
+          this._loadTranscoder(mp2WasmUrl);
+          if (this._transcoderFailed) return;
+        }
+      }
+      remuxer.setTrackMetadata(metadata);
+    };
+    remuxer.onInitSegment = (type, segment) => {
+      this._emitOutput(type, () => this._callbacks.onInitSegment(type, segment));
+    };
+    remuxer.onMediaSegment = (type, segment) => {
+      this._emitOutput(type, () => this._callbacks.onMediaSegment(type, segment));
+    };
+    return demuxer;
+  }
+
+  private _emitOutput(track: string, emit: () => void): void {
+    if (this._heldOutput) {
+      this._heldOutput.push({ transcoded: track === "audio" && this._needsTranscoder, emit });
+    } else {
+      emit();
+    }
+  }
+
+  /** Load the MP2 transcoder on first use, holding back output until it is known to work. */
+  private _loadTranscoder(wasmUrl: string): void {
+    if (this._transcoder || this._transcoderFailed) return;
+    this._heldOutput ??= [];
+    if (this._transcoderLoad) return;
+
+    const abort = new AbortController();
+    let resolve!: () => void;
+    let reject!: (error: unknown) => void;
+    const settled = new Promise<void>((onResolve, onReject) => {
+      resolve = onResolve;
+      reject = onReject;
+    });
+    const timeout = setTimeout(() => {
+      finish(new Error(`No response within ${TRANSCODER_LOAD_TIMEOUT_MS / 1000}s`));
+      abort.abort();
+    }, TRANSCODER_LOAD_TIMEOUT_MS);
+    const load: TranscoderLoad = {
+      settled,
+      cancel: () => {
+        clearTimeout(timeout);
+        abort.abort();
+        resolve();
+      },
+    };
+    const finish = (result: Mp2Transcoder | Error) => {
+      if (this._transcoderLoad !== load) {
+        // Cancelled or timed out before.
+        if (!(result instanceof Error)) result.destroy();
+        return;
+      }
+      clearTimeout(timeout);
+      this._transcoderLoad = null;
+      try {
+        if (result instanceof Error) {
+          this._onTranscoderLoadFailed(result);
+        } else {
+          this._transcoder = result;
+          this._remuxer?.setAudioTranscoder(result);
+        }
+        resolve();
+      } catch (error) {
+        reject(error);
+      } finally {
+        const held = this._heldOutput ?? [];
+        this._heldOutput = null;
+        for (const output of held) output.emit();
+      }
+    };
+    this._transcoderLoad = load;
+    Mp2Transcoder.load(wasmUrl, abort.signal).then(finish, finish);
+  }
+
+  private _onTranscoderLoadFailed(error: Error): void {
+    Log.e(this.TAG, `Failed to load the MP2 transcoder: ${error.message}`);
+    this._heldOutput = this._heldOutput?.filter((output) => !output.transcoded) ?? null;
+    // Loading is retried if MP2 audio appears later.
+    if (!this._needsTranscoder) return;
+    // Without a transcoder the stream plays as video only.
+    this._transcoderFailed = true;
+    this._callbacks.onDemuxError(PlayerErrors.CODEC_UNSUPPORTED, `MP2 transcoder: ${error.message}`, {
+      track: "audio",
+      codec: "mp2",
+    });
+  }
+
+  // ---- fMP4 passthrough path ----
+
+  private async _loadFmp4Init(initUrl: string, runId: number): Promise<void> {
+    this._fmp4Mode = true;
+    let url = initUrl;
+    let data: Uint8Array;
+    try {
+      const response = await fetch(initUrl, { referrerPolicy: REFERRER_POLICY });
+      url = response.url || initUrl;
+      if (!response.ok) {
+        throw new LoadError(PlayerErrors.HTTP_STATUS_CODE_INVALID, {
+          code: response.status,
+          msg: response.statusText,
+          url,
+        });
+      }
+      data = new Uint8Array(await response.arrayBuffer());
+    } catch (error) {
+      if (error instanceof LoadError) throw error;
+      throw new LoadError(PlayerErrors.REQUEST_FAILED, {
+        code: -1,
+        msg: error instanceof Error ? error.message : String(error),
+        url,
+      });
+    }
+    // Superseded mid-fetch (seek/reload/destroy): don't append a stale init segment
+    if (this._runId !== runId) return;
+    this._sendFmp4Init(data);
+  }
+
+  private _sendFmp4Init(data: Uint8Array): void {
+    const initInfo = parseInitSegment(data);
+    this._fmp4Timescales = initInfo.timescales;
+    this._fmp4TimestampOffsetWarningLogged = false;
+    for (const track of initInfo.tracks) {
+      this._handleFmp4TrackMetadata(track);
+    }
+    const codec = initInfo.codecs.join(",") || this._hlsSource?.info.codecs || "";
+    this._callbacks.onInitSegment("video", {
+      container: "video/mp4",
+      codec,
+      data: toArrayBuffer(data),
+    });
+    this._fmp4InitSent = true;
+  }
+
+  private _warnFmp4TimestampOffsetUnavailable(reason: string): void {
+    if (this._fmp4TimestampOffsetWarningLogged) {
+      return;
+    }
+    this._fmp4TimestampOffsetWarningLogged = true;
+    Log.w(this.TAG, `fMP4 timestampOffset unavailable: ${reason}; appending media with original tfdt`);
+  }
+
+  private _getFmp4TimestampOffset(meta: SegmentMeta, media: Uint8Array): number | undefined {
+    if (this._fmp4Timescales.size === 0) {
+      this._warnFmp4TimestampOffsetUnavailable("init segment timescales missing");
+      return undefined;
+    }
+
+    const segmentStart = getSegmentStartTime(media, this._fmp4Timescales);
+    if (segmentStart === null) {
+      this._warnFmp4TimestampOffsetUnavailable("media segment has no tfdt");
+      return undefined;
+    }
+
+    const timestampOffset = (meta.start - segmentStart) * 1000;
+    return Math.abs(timestampOffset) < 0.001 ? 0 : timestampOffset;
+  }
+
+  /** Forward a fully buffered fMP4 segment to MSE (extracting the init part on first use). */
+  private _flushFmp4Segment(meta: SegmentMeta): void {
+    if (this._fmp4Chunks.length === 0) {
+      return;
+    }
+    const segment = concatBytes(this._fmp4Chunks);
+    this._fmp4Chunks = [];
+
+    let media: Uint8Array = segment;
+    if (!this._fmp4InitSent) {
+      if (!containsMoov(segment)) {
+        this._callbacks.onDemuxError(PlayerErrors.FORMAT_ERROR, "fMP4 stream has no initialization segment (moov)");
+        return;
+      }
+      const parts = splitInitFromSegment(segment);
+      this._sendFmp4Init(parts.init);
+      media = parts.media;
+    }
+
+    if (media.byteLength > 0) {
+      this._pendingDtsOffsetMs = 0;
+      this._callbacks.onMediaSegment("video", {
+        data: toArrayBuffer(media),
+        timestampOffset: this._getFmp4TimestampOffset(meta, media),
+      });
+    }
+  }
+}
+
+export default Pipeline;

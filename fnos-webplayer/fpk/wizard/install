@@ -1,0 +1,94 @@
+[
+    {
+        "stepTitle": "${install.stepTitle1}",
+        "items": [
+            {
+                "type": "tips",
+                "helpText": "${install.helpText}"
+            },
+            {
+                "type": "text",
+                "field": "port",
+                "label": "${install.portLabel}",
+                "initValue": "5140",
+                "rules": [
+                    {
+                        "required": true,
+                        "message": "${install.portRequired}"
+                    },
+                    {
+                        "pattern": "^([1-9][0-9]{2,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5])$",
+                        "message": "${install.portPattern}"
+                    }
+                ]
+            },
+            {
+                "type": "text",
+                "field": "wizard_m3u_url",
+                "label": "${install.m3uLabel}",
+                "initValue": "",
+                "rules": []
+            },
+            {
+                "type": "tips",
+                "helpText": "${install.m3uHint}"
+            },
+            {
+                "type": "text",
+                "field": "wizard_epg_url",
+                "label": "${install.epgLabel}",
+                "initValue": "",
+                "rules": []
+            },
+            {
+                "type": "tips",
+                "helpText": "${install.epgHint}"
+            },
+            {
+                "type": "select",
+                "field": "wizard_refresh_minutes",
+                "label": "${install.refreshLabel}",
+                "initValue": "120",
+                "options": [
+                    {
+                        "label": "${install.refreshOff}",
+                        "value": "0"
+                    },
+                    {
+                        "label": "${install.refresh30}",
+                        "value": "30"
+                    },
+                    {
+                        "label": "${install.refresh60}",
+                        "value": "60"
+                    },
+                    {
+                        "label": "${install.refresh120}",
+                        "value": "120"
+                    },
+                    {
+                        "label": "${install.refresh360}",
+                        "value": "360"
+                    },
+                    {
+                        "label": "${install.refresh720}",
+                        "value": "720"
+                    },
+                    {
+                        "label": "${install.refresh1440}",
+                        "value": "1440"
+                    }
+                ]
+            }
+        ]
+    },
+    {
+        "stepTitle": "${install.stepTitle2}",
+        "items": [
+            {
+                "type": "tips",
+                "helpText": "${install.finishHint}"
+            }
+        ]
+    }
+]

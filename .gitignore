@@ -1,0 +1,35 @@
+# dependencies & build output
+node_modules/
+dist/
+target/
+target-macos/
+.vite/
+*.tsbuildinfo
+
+# local packages / binaries produced by builds
+*.fpk
+*.dmg
+windows/rust/iptv-player/target*/**
+
+# 保留构建所必需的引擎二进制（如仓库中已包含）
+!windows/rust/iptv-player/assets/tvgate.exe
+!windows/rust/iptv-player/assets/tvgate-macos
+
+# runtime data & local configuration
+config.json
+status.json
+desktop-state.json
+sources/
+webview2/
+*.log
+*.pid
+*.local
+.env
+.env.*
+
+# OS / editor
+.DS_Store
+__MACOSX/
+Thumbs.db
+.idea/
+.vscode/

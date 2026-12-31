@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>IPTV 播放器</title>
+<style>
+  html, body { height: 100%; margin: 0; }
+  body {
+    display: flex; align-items: center; justify-content: center;
+    background: radial-gradient(1200px 700px at 20% 10%, #0e2a4a 0%, #071326 45%, #040912 100%);
+    color: #dbeafe; font-family: "Microsoft YaHei UI", "Segoe UI", system-ui, sans-serif;
+    user-select: none; overflow: hidden;
+  }
+  .box { display: flex; flex-direction: column; align-items: center; gap: 18px; }
+  .logo {
+    width: 76px; height: 76px; border-radius: 22px;
+    background: linear-gradient(135deg, #22d3ee, #3b82f6 55%, #6366f1);
+    display: flex; align-items: center; justify-content: center;
+    box-shadow: 0 16px 40px rgba(34, 211, 238, .28);
+    font-size: 38px;
+  }
+  h1 { margin: 0; font-size: 24px; font-weight: 600; letter-spacing: .5px; }
+  p { margin: 0; font-size: 13px; color: #93b4d4; }
+  .spinner {
+    width: 26px; height: 26px; border-radius: 50%;
+    border: 3px solid rgba(125, 211, 252, .22); border-top-color: #38bdf8;
+    animation: spin .9s linear infinite;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+</style>
+</head>
+<body>
+  <div class="box">
+    <div class="logo">📺</div>
+    <h1>IPTV 播放器</h1>
+    <div class="spinner"></div>
+    <p>正在启动本地播放服务与流媒体引擎…</p>
+  </div>
+</body>
+</html>

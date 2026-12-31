@@ -1,0 +1,8 @@
+#!/bin/bash
+
+APP_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+APPDEST="${TRIM_APPDEST:-${APP_ROOT}/target}"
+
+chmod 755 "${APPDEST}/bin/rtp2httpd" 2>/dev/null
+
+exit 0

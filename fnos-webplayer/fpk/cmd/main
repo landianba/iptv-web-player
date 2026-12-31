@@ -1,0 +1,245 @@
+#!/bin/bash
+
+APP_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+APPDEST="${TRIM_APPDEST:-${APP_ROOT}/target}"
+VAR_DIR="${TRIM_PKGVAR:-${APP_ROOT}/var}"
+LOG_FILE="${VAR_DIR}/info.log"
+PID_FILE="${VAR_DIR}/app.pid"
+ENGINE_PID_FILE="${VAR_DIR}/engine.pid"
+DEF_PORT=5140
+DEF_ENGINE_PORT=15140
+
+log_msg() {
+    printf '%s - %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$1" >> "${LOG_FILE}" 2>/dev/null
+}
+
+fail_user() {
+    if [ -n "${TRIM_TEMP_LOGFILE:-}" ]; then
+        printf '%s\n' "$1" > "${TRIM_TEMP_LOGFILE}" 2>/dev/null
+    fi
+    log_msg "ERROR: $1"
+    exit 1
+}
+
+tail_log() {
+    tail -n 15 "${LOG_FILE}" 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g'
+}
+
+rotate_log() {
+    local sz
+    [ -f "${LOG_FILE}" ] || return 0
+    sz="$(stat -c %s "${LOG_FILE}" 2>/dev/null)"
+    case "${sz}" in ''|*[!0-9]*) return 0 ;; esac
+    if [ "${sz}" -gt 5242880 ]; then
+        mv -f "${LOG_FILE}" "${LOG_FILE}.1" 2>/dev/null
+    fi
+    return 0
+}
+
+valid_port() {
+    case "$1" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    [ "$1" -ge 1 ] && [ "$1" -le 65535 ]
+}
+
+pick_port() {
+    local p
+    # 网页端修改过的端口记录在 web.port，优先沿用（重装时 install_callback 会清除它）
+    if [ -f "${VAR_DIR}/web.port" ]; then
+        p="$(head -n 1 "${VAR_DIR}/web.port" 2>/dev/null | tr -d '[:space:]')"
+        if valid_port "$p"; then
+            printf '%s' "$p"
+            return 0
+        fi
+    fi
+    p="${port:-}"
+    if ! valid_port "$p"; then
+        p="${TRIM_SERVICE_PORT:-}"
+    fi
+    if ! valid_port "$p"; then
+        p="${DEF_PORT}"
+    fi
+    printf '%s' "$p"
+}
+
+port_taken() {
+    ss -ltn 2>/dev/null | awk -v want=":$1" '
+        NR > 1 {
+            n = split($4, a, ":")
+            if (a[n] == substr(want, 2)) { found = 1 }
+        }
+        END { exit found ? 0 : 1 }
+    '
+}
+
+pick_engine_port() {
+    local p i
+    if [ -f "${VAR_DIR}/engine.port" ]; then
+        p="$(head -n 1 "${VAR_DIR}/engine.port" 2>/dev/null | tr -d '[:space:]')"
+        if valid_port "$p" && ! port_taken "$p"; then
+            printf '%s' "$p"
+            return 0
+        fi
+    fi
+    p="${DEF_ENGINE_PORT}"
+    i=0
+    while [ "${i}" -lt 40 ]; do
+        if ! port_taken "$p"; then
+            printf '%s' "$p" > "${VAR_DIR}/engine.port" 2>/dev/null
+            printf '%s' "$p"
+            return 0
+        fi
+        p=$((p + 1))
+        i=$((i + 1))
+    done
+    printf '%s' "${DEF_ENGINE_PORT}"
+}
+
+find_node() {
+    local rt
+    for rt in nodejs_v24 nodejs_v22 nodejs; do
+        if [ -x "/var/apps/${rt}/target/bin/node" ]; then
+            printf '%s' "/var/apps/${rt}/target/bin/node"
+            return 0
+        fi
+    done
+    if command -v node >/dev/null 2>&1; then
+        command -v node
+        return 0
+    fi
+    return 1
+}
+
+read_pid() {
+    local p
+    [ -f "${PID_FILE}" ] || return 1
+    p="$(head -n 1 "${PID_FILE}" 2>/dev/null | tr -d '[:space:]')"
+    case "${p}" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    kill -0 "${p}" 2>/dev/null || return 1
+    printf '%s' "${p}"
+}
+
+wait_health() {
+    local i code
+    i=0
+    while [ "${i}" -lt 60 ]; do
+        code="$(curl --noproxy '*' -s -o /dev/null -m 2 -w '%{http_code}' "http://127.0.0.1:$1/api/health" 2>/dev/null)"
+        if [ "${code}" = "200" ]; then
+            return 0
+        fi
+        kill -0 "$2" 2>/dev/null || return 1
+        sleep 0.25
+        i=$((i + 1))
+    done
+    return 1
+}
+
+do_start() {
+    local sport eport pid node_bin
+    if read_pid >/dev/null 2>&1; then
+        log_msg "服务已在运行，跳过启动。"
+        exit 0
+    fi
+    node_bin="$(find_node)" || fail_user "未找到 Node.js 运行时，请先在应用中心安装 nodejs_v24。"
+    sport="$(pick_port)"
+    if ! valid_port "${sport}"; then
+        fail_user "端口配置无效：${sport}"
+    fi
+    if port_taken "${sport}"; then
+        fail_user "端口 ${sport} 已被其他程序占用，请在应用设置里更换端口后重试。"
+    fi
+    eport="$(pick_engine_port)"
+    if ! valid_port "${eport}"; then
+        eport="${DEF_ENGINE_PORT}"
+    fi
+
+    mkdir -p "${VAR_DIR}/sources" 2>/dev/null
+    chmod 755 "${APPDEST}/bin/rtp2httpd" 2>/dev/null
+    rotate_log
+
+    export IPTVWP_APP="${APPDEST}"
+    export IPTVWP_VAR="${VAR_DIR}"
+    export IPTVWP_PORT="${sport}"
+    export IPTVWP_ENGINE_PORT="${eport}"
+    export PORT="${sport}"
+    export HOME="${VAR_DIR}"
+
+    nohup "${node_bin}" "${APPDEST}/server/server.mjs" >> "${LOG_FILE}" 2>&1 < /dev/null &
+    pid=$!
+    printf '%s' "${pid}" > "${PID_FILE}"
+
+    if wait_health "${sport}" "${pid}"; then
+        log_msg "服务已启动，端口 ${sport}，引擎端口 ${eport}，node=${node_bin}。"
+        exit 0
+    fi
+    if kill -0 "${pid}" 2>/dev/null; then
+        log_msg "警告：服务进程已启动但健康检查未通过，端口 ${sport}。"
+        exit 0
+    fi
+    rm -f "${PID_FILE}"
+    local detail
+    detail="$(tail_log)"
+    log_msg "服务启动失败，端口 ${sport}。"
+    fail_user "服务启动失败，端口 ${sport} 可能被占用或权限不足。日志：
+${detail}"
+}
+
+do_stop() {
+    local pid i ep
+    pid="$(read_pid)"
+    if [ -n "${pid}" ]; then
+        kill "${pid}" 2>/dev/null
+        i=0
+        while [ "${i}" -lt 50 ]; do
+            kill -0 "${pid}" 2>/dev/null || break
+            sleep 0.1
+            i=$((i + 1))
+        done
+        if kill -0 "${pid}" 2>/dev/null; then
+            kill -9 "${pid}" 2>/dev/null
+        fi
+    fi
+    rm -f "${PID_FILE}" 2>/dev/null
+
+    if [ -f "${ENGINE_PID_FILE}" ]; then
+        ep="$(head -n 1 "${ENGINE_PID_FILE}" 2>/dev/null | tr -d '[:space:]')"
+        case "${ep}" in
+            ''|*[!0-9]*) ;;
+            *)
+                if kill -0 "${ep}" 2>/dev/null; then
+                    kill "${ep}" 2>/dev/null
+                    sleep 0.3
+                    kill -0 "${ep}" 2>/dev/null && kill -9 "${ep}" 2>/dev/null
+                fi
+                ;;
+        esac
+        rm -f "${ENGINE_PID_FILE}" 2>/dev/null
+    fi
+    pkill -f -- "${APPDEST}/bin/rtp2httpd -c ${VAR_DIR}/rtp2httpd.conf" 2>/dev/null
+    return 0
+}
+
+mkdir -p "${VAR_DIR}" 2>/dev/null
+
+case "${1:-}" in
+    start)
+        do_start
+        ;;
+    stop)
+        do_stop
+        exit 0
+        ;;
+    status)
+        if read_pid >/dev/null 2>&1; then
+            exit 0
+        fi
+        rm -f "${PID_FILE}" 2>/dev/null
+        exit 3
+        ;;
+    *)
+        exit 1
+        ;;
+esac

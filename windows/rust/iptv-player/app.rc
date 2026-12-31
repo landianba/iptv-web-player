@@ -1,0 +1,29 @@
+1 ICON "assets/icon.ico"
+
+1 VERSIONINFO
+FILEVERSION 1,4,3,0
+PRODUCTVERSION 1,4,3,0
+FILEFLAGSMASK 0x3fL
+FILEFLAGS 0x0L
+FILEOS 0x40004L
+FILETYPE 0x1L
+FILESUBTYPE 0x0L
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904b0"
+    BEGIN
+      VALUE "CompanyName", "landianba"
+      VALUE "FileDescription", "IPTV Player (Rust + WebView2)"
+      VALUE "FileVersion", "1.4.3.0"
+      VALUE "InternalName", "IPTVPlayer"
+      VALUE "OriginalFilename", "IPTVPlayer.exe"
+      VALUE "ProductName", "IPTV Player"
+      VALUE "ProductVersion", "1.4.3"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END

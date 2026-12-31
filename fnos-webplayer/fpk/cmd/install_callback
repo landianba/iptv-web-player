@@ -1,0 +1,90 @@
+#!/bin/bash
+
+APP_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+APPDEST="${TRIM_APPDEST:-${APP_ROOT}/target}"
+VAR_DIR="${TRIM_PKGVAR:-${APP_ROOT}/var}"
+LOG_FILE="${VAR_DIR}/info.log"
+CONFIG_FILE="${VAR_DIR}/config.json"
+
+log_msg() {
+    printf '%s - %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$1" >> "${LOG_FILE}" 2>/dev/null
+}
+
+fail_user() {
+    if [ -n "${TRIM_TEMP_LOGFILE:-}" ]; then
+        printf '%s\n' "$1" > "${TRIM_TEMP_LOGFILE}" 2>/dev/null
+    fi
+    log_msg "ERROR: $1"
+    exit 1
+}
+
+json_escape() {
+    printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
+}
+
+trim() {
+    printf '%s' "$1" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//'
+}
+
+mkdir -p "${VAR_DIR}/sources" 2>/dev/null || fail_user "无法创建数据目录：${VAR_DIR}"
+
+chmod 755 "${APPDEST}/bin/rtp2httpd" 2>/dev/null
+if [ -f "${APPDEST}/bin/rtp2httpd" ] && [ ! -x "${APPDEST}/bin/rtp2httpd" ]; then
+    fail_user "无法设置 rtp2httpd 执行权限：${APPDEST}/bin/rtp2httpd"
+fi
+
+OWNER="${TRIM_USERNAME:-}"
+if [ -z "${OWNER}" ]; then
+    OWNER="$(stat -c %U "${VAR_DIR}" 2>/dev/null)"
+fi
+case "${OWNER}" in
+    ''|root|UNKNOWN) OWNER="" ;;
+esac
+
+WIZ_M3U="$(trim "${wizard_m3u_url:-}")"
+WIZ_EPG="$(trim "${wizard_epg_url:-}")"
+WIZ_REFRESH="$(trim "${wizard_refresh_minutes:-}")"
+
+# 升级安装，或重装时未在向导里填写任何新播放源：保留已有配置
+if [ -f "${CONFIG_FILE}" ] && { [ -n "${TRIM_OLD_APPVER:-}" ] || { [ -z "${WIZ_M3U}" ] && [ -z "${WIZ_EPG}" ] && [ -z "${WIZ_REFRESH}" ]; }; }; then
+    log_msg "检测到已有播放源配置，保留现有配置。"
+else
+    m3u="${WIZ_M3U}"
+    epg="${WIZ_EPG}"
+    refresh="${WIZ_REFRESH:-120}"
+    case "${refresh}" in ''|*[!0-9]*) refresh=120 ;; esac
+    case "${m3u}" in
+        http://*|https://*) ;;
+        *) [ -n "${m3u}" ] && log_msg "忽略无效的 M3U 地址：${m3u}"; m3u="" ;;
+    esac
+    case "${epg}" in
+        http://*|https://*) ;;
+        *) [ -n "${epg}" ] && log_msg "忽略无效的 EPG 地址：${epg}"; epg="" ;;
+    esac
+    {
+        printf '{\n'
+        printf '  "m3uUrl": "%s",\n' "$(json_escape "${m3u}")"
+        printf '  "epgUrl": "%s",\n' "$(json_escape "${epg}")"
+        printf '  "refreshMinutes": %s\n' "${refresh}"
+        printf '}\n'
+    } > "${CONFIG_FILE}.tmp" || fail_user "无法写入配置文件：${CONFIG_FILE}"
+    mv -f "${CONFIG_FILE}.tmp" "${CONFIG_FILE}" || fail_user "无法保存配置文件：${CONFIG_FILE}"
+    rm -f "${VAR_DIR}/web.port" 2>/dev/null
+    log_msg "已写入初始播放源配置：m3u=${m3u:-<空>} epg=${epg:-<空>} refresh=${refresh}。"
+    if [ -n "${OWNER}" ]; then
+        chown "${OWNER}:${OWNER}" "${CONFIG_FILE}" 2>/dev/null
+    fi
+    chmod 640 "${CONFIG_FILE}" 2>/dev/null
+fi
+
+if [ -n "${OWNER}" ]; then
+    chown -R "${OWNER}:${OWNER}" "${VAR_DIR}" 2>/dev/null
+fi
+chmod 750 "${VAR_DIR}" 2>/dev/null
+touch "${LOG_FILE}" 2>/dev/null
+if [ -n "${OWNER}" ]; then
+    chown "${OWNER}:${OWNER}" "${LOG_FILE}" 2>/dev/null
+fi
+chmod 640 "${LOG_FILE}" 2>/dev/null
+
+exit 0

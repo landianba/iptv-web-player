@@ -1,0 +1,31 @@
+[common]
+displayName = "IPTV Web Player"
+desc = "A web live-TV player powered by the rtp2httpd engine. Add multiple M3U sources with their own names (e.g. Telecom IPTV, Mobile IPTV) and switch between them in the player, import EPG guides, automatic RTSP unicast catch-up (playseek) for Telecom sources, change the access port, choose from 6 built-in color themes, with channel groups, search, catchup and multicast/RTSP-to-HTTP support."
+changelog = "1.3.0: faster channel switching (4K zap optimization: worker prewarm, MSE/decoder session reuse and timeline continuation), fixed reuse-path errors and improved stability, version number shown in UI."
+maintainer = "landianba"
+distributor = "landianba"
+
+[entry]
+title = "IPTV Web Player"
+desc = "Open the web player and watch live TV"
+
+[install]
+stepTitle1 = "Service port and playlist sources"
+stepTitle2 = "Finish"
+helpText = "The service starts on the port below. You can optionally enter an M3U playlist URL and an EPG guide URL now, or configure them later from the Sources button in the player."
+portLabel = "Service port"
+portRequired = "Please enter a service port"
+portPattern = "Port must be between 1 and 65535; a free port above 1024 is recommended"
+m3uLabel = "M3U playlist URL (optional)"
+m3uHint = "An http:// or https:// subscription link, e.g. http://example.com/playlist.m3u. It can be changed in the player at any time."
+epgLabel = "EPG guide URL (optional)"
+epgHint = "Leave empty to use the EPG URL declared in the M3U header (x-tvg-url / url-tvg)."
+refreshLabel = "Auto refresh interval"
+refreshOff = "Do not auto refresh"
+refresh30 = "Every 30 minutes"
+refresh60 = "Every hour"
+refresh120 = "Every 2 hours (recommended)"
+refresh360 = "Every 6 hours"
+refresh720 = "Every 12 hours"
+refresh1440 = "Every 24 hours"
+finishHint = "Click Next to finish installation. Then open the IPTV Web Player icon on the fnOS desktop or in App Center."

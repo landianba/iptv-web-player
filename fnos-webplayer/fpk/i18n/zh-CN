@@ -1,0 +1,31 @@
+[common]
+displayName = "IPTV 网页播放器"
+desc = "基于 rtp2httpd 内核的网页直播播放器，支持添加多个 M3U 播放源并独立命名（如「电信IPTV」「移动IPTV」）随时切换，可导入 EPG 节目单、电信单播 RTSP 自动回看（playseek）、设置访问端口，内置 6 套主题配色，支持分组、搜索、回看、组播/RTSP 转 HTTP。"
+changelog = "1.3.0：切台提速（4K 秒切优化：Worker 预热、MSE/解码器会话复用与时间线接续）、修复复用路径异常并提升播放稳定性、界面显示版本号。"
+maintainer = "landianba"
+distributor = "landianba"
+
+[entry]
+title = "IPTV 网页播放器"
+desc = "打开网页播放器观看直播电视"
+
+[install]
+stepTitle1 = "服务端口与播放源"
+stepTitle2 = "完成"
+helpText = "服务将使用下方端口启动。可以在下方直接填入 M3U 播放列表地址和 EPG 节目单地址（均可留空，稍后在播放器右上角「播放源」中再配置）。"
+portLabel = "服务端口"
+portRequired = "请填写服务端口"
+portPattern = "端口必须是 1-65535 之间的数字，建议使用 1024 以上且未被占用的端口"
+m3uLabel = "M3U 播放列表地址（可选）"
+m3uHint = "支持 http:// 或 https:// 开头的订阅链接，例如 http://example.com/playlist.m3u；安装后可在播放器内随时修改。"
+epgLabel = "EPG 节目单地址（可选）"
+epgHint = "留空则自动使用 M3U 文件头中声明的 EPG 地址（x-tvg-url / url-tvg）。"
+refreshLabel = "自动刷新间隔"
+refreshOff = "不自动刷新"
+refresh30 = "每 30 分钟"
+refresh60 = "每 1 小时"
+refresh120 = "每 2 小时（推荐）"
+refresh360 = "每 6 小时"
+refresh720 = "每 12 小时"
+refresh1440 = "每 24 小时"
+finishHint = "点击下一步完成安装。安装完成后在飞牛桌面或应用中心点击「IPTV 网页播放器」图标即可打开。"

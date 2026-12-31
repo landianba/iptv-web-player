@@ -1,0 +1,7 @@
+{
+    "defaults": {
+        "run-as": "package"
+    },
+    "username": "iptv-webplayer",
+    "groupname": "iptv-webplayer"
+}

@@ -1,0 +1,17 @@
+IPTV 播放器 macOS 版 1.4.3（Apple Silicon / arm64）
+
+安装：
+1. 打开 DMG，将「IPTV播放器.app」拖到「Applications」文件夹。
+2. 首次启动：在「应用程序」中右键点击「IPTV播放器」，选择「打开」；若系统提示“未验证的开发者”，再次点击「打开」即可。
+   也可以在终端执行：xattr -dr com.apple.quarantine "/Applications/IPTV播放器.app"
+
+数据目录：
+~/Library/Application Support/IPTVWebPlayer
+（包含 config.json、sources/、bin/tvgate、app.log、engine.log 等）
+可用环境变量 IPTVWP_VAR 指定其他数据目录。
+
+说明：
+- 应用内已内置 tvgate 流媒体引擎，无需另外安装依赖或浏览器。
+- 托盘图标（菜单栏）支持显示/隐藏、新建窗口、全屏、置顶、画中画、复制访问地址、打开网页版、打开数据目录、关闭到托盘、退出。
+- 快捷键：⌘F 全屏 / Esc 退出全屏，⌘R 刷新，⌘0 重置缩放，⌘+/- 缩放，⌘W 关闭窗口，⌘Q 退出。
+- 本安装包为 ad-hoc 签名（无 Apple 开发者公证），首次打开按上面第 2 步操作即可。
