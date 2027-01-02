@@ -26,8 +26,13 @@ export default defineConfig(({ mode }) => {
       },
     },
     server: {
-      // 开发时如需代理本地播放器服务，请在这里按需配置 proxy
-      proxy: {},
+      proxy: {
+        // "/playlist.m3u": "http://router.ccca.cc:5140",
+        // "/epg.xml.gz": "http://router.ccca.cc:5140",
+        // "^/%E5%A4%AE%E8%A7%86/.*": "http://router.ccca.cc:5140",
+        // "^/%E8%B6%85%E9%AB%98%E6%B8%85/.*": "http://router.ccca.cc:5140",
+        // "^/%E9%AB%98%E6%B8%85/.*": "http://router.ccca.cc:5140",
+      },
     },
     test: {
       include: ["src/**/*.test.ts"],

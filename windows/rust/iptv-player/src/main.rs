@@ -629,9 +629,9 @@ fn build_macos_menu() -> Option<Menu> {
         let app_m = Submenu::with_items(APP_TITLE, true, &[
             &PredefinedMenuItem::about(Some("关于 IPTV 播放器"), Some(AboutMetadata {
                 name: Some(APP_TITLE.into()),
-                version: Some("1.4.3".into()),
-                short_version: Some("1.4.3".into()),
-                copyright: Some("IPTV Web Player 1.4.3".into()),
+                version: Some("1.5.0".into()),
+                short_version: Some("1.5.0".into()),
+                copyright: Some("IPTV Web Player 1.5.0".into()),
                 ..Default::default()
             })),
             &PredefinedMenuItem::separator(),

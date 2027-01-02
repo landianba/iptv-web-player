@@ -1,6 +1,6 @@
 # IPTV Web Player
 
-基于 [rtp2httpd](https://github.com/stackia/rtp2httpd) 3.18.2 的 Web UI / 流媒体内核与 [tvgate](https://github.com/qist/tvgate) 引擎构建的 IPTV 播放器，包含：
+基于 [rtp2httpd](https://github.com/stackia/rtp2httpd) 3.19.0 的 Web UI / 流媒体内核与 [tvgate](https://github.com/qist/tvgate) 引擎构建的 IPTV 播放器，包含：
 
 - **飞牛 fnOS 插件版（网页播放器）**：浏览器打开即用，可在界面中导入并管理多个 M3U 播放源与 EPG 节目单地址
 - **Windows 桌面版**：Rust + WebView2 单文件 `.exe`，不依赖浏览器
@@ -130,8 +130,17 @@ bash build-macos.sh
 
 ## 版本
 
-- 桌面播放器：`1.4.3`
-- 飞牛插件：`1.3.0`
+- 桌面播放器：`1.5.0`
+- 飞牛插件：`1.5.0`
+
+### 1.5.0 要点
+
+- 同步上游 rtp2httpd 3.19.0 引擎与 Web UI 修复
+- 回看改为单路连续流，减少跨节目切换与重连卡顿
+- 直播切台、进入回看、回看切节目、手动/自动返回直播均支持双槽位无缝切换
+- 回看卡顿看门狗、连续流失败自动回退分段回看、追到直播边缘自动切回直播
+- 修复回看模式下的“返回直播”按钮与直播状态标识
+- Windows 桌面版修复图标与版本资源嵌入（构建时强制使用 windres 编译 app.rc）
 
 ### 1.4.3 / fnOS 1.3.0 要点
 

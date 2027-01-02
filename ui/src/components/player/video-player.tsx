@@ -140,7 +140,14 @@ type PendingTransition = {
   frameHandle?: number;
   /** The slot is playing; the switch completes with its first frame. */
   playing?: boolean;
+  /** 单段连续回看流（用于加载失败时回退到按节目分段）。 */
+  continuous?: boolean;
 };
+
+/** 连续回看模式生成的是从起始时间一直到未来数小时的单个长时段。 */
+function isContinuousCatchupSegments(segments: readonly PlayerSegment[]): boolean {
+  return segments.length === 1 && segments[0].duration > 3600;
+}
 
 function otherSlot(id: SlotId): SlotId {
   return id === "a" ? "b" : "a";
@@ -372,6 +379,14 @@ function VideoPlayerComponent({
   const [decodeErrorStreak, setDecodeErrorStreak] = useState(0);
   /** Synchronous flag: segments reload is error recovery, not a user/channel switch. */
   const isRetrySeekRef = useRef(false);
+  /** 回看连续流模式在遇到上游不支持未来时间窗时自动回退到分段回看。 */
+  const catchupContinuousFallbackRef = useRef(false);
+  /** 当前已加载的是单段连续回看流（时长远大於普通分段）。 */
+  const activeSegmentsContinuousRef = useRef(false);
+  /** 防止连续回看追到直播边缘后重复触发回看→直播的切换。 */
+  const catchupLiveHandoffRef = useRef<number | null>(null);
+  const prevPlayModeRef = useRef<"live" | "catchup">(playMode);
+  const catchupToLiveTransitionRef = useRef(false);
   const stablePlaybackTimeoutRef = useRef<number>(0);
   /** Pending delayed reconnect timer (exponential backoff). */
   const retryDelayTimerRef = useRef<number>(0);
@@ -811,6 +826,7 @@ function VideoPlayerComponent({
       const seekTime = mseToWallClock(currentVideoTimeRef.current, streamStartTime);
       return buildCatchupSegments(source, seekTime, {
         overlapMs: playbackBackendKind === "native" ? 0 : undefined,
+        continuous: !catchupContinuousFallbackRef.current,
         programs: catchupPrograms,
       });
     }
@@ -820,6 +836,16 @@ function VideoPlayerComponent({
   const runPlayerErrorRecovery = useEffectEvent((playerError: PlayerError, slotId: SlotId) => {
     console.error("Player error:", playerError);
     setWarning(null);
+    // 连续回看流在拉流阶段失败时，标记回退，后续重试改用按节目分段的时间窗。
+    if (playMode === "catchup") {
+      const pending = pendingTransitionRef.current;
+      if (
+        pending?.continuous ||
+        (!pending && activeSegmentsContinuousRef.current && currentVideoTimeRef.current < 2)
+      ) {
+        catchupContinuousFallbackRef.current = true;
+      }
+    }
     // Reloading must not start playback that the user has paused.
     if (userPausedRef.current) shouldAutoPlayRef.current = false;
 
@@ -962,6 +988,13 @@ function VideoPlayerComponent({
       prevStreamRef.current != null &&
       (channel.id !== prevStreamRef.current.channelId || activeSourceIndex !== prevStreamRef.current.sourceIndex);
 
+    catchupToLiveTransitionRef.current = prevPlayModeRef.current === "catchup" && playMode === "live";
+    prevPlayModeRef.current = playMode;
+    catchupLiveHandoffRef.current = null;
+    if (isStreamChange) {
+      catchupContinuousFallbackRef.current = false;
+    }
+
     if (isRetrySeekRef.current && !isStreamChange) {
       isRetrySeekRef.current = false;
     } else {
@@ -982,6 +1015,33 @@ function VideoPlayerComponent({
   const handleAudioSuspended = useEffectEvent(() => {
     setNeedsUserInteraction(true);
   });
+
+  // 连续回看流会自然播放到直播边缘（当前播放位置对应的墙上时间追上现在）。
+  // 此时自动切回直播 URL：双槽位预热保证画面不黑屏，同时恢复直播追帧与直播态 UI。
+  const maybeHandoffCatchupToLive = useEffectEvent((time: number) => {
+    if (playMode !== "catchup" || userPausedRef.current || error) return;
+    if (!streamStartTime || pendingTransitionRef.current || time <= 0.5) return;
+    const playbackWallMs = mseToWallClock(time, streamStartTime).getTime();
+    const behindLiveMs = Date.now() - playbackWallMs;
+    if (behindLiveMs > 3500 || behindLiveMs < -15000) return;
+    if (catchupLiveHandoffRef.current === streamStartTime.getTime()) return;
+    catchupLiveHandoffRef.current = streamStartTime.getTime();
+    shouldAutoPlayRef.current = true;
+    onSeek?.(new Date(), true);
+  });
+
+  // 兜底轮询：个别浏览器在 MSE 最后一帧或后台切回时可能延迟 timeupdate，
+  // 每秒检查一次当前播放位置是否已到直播边缘。
+  useEffect(() => {
+    if (playMode !== "catchup") return;
+    const timer = window.setInterval(() => {
+      const player = getActivePlayer();
+      if (!player) return;
+      const state = player.getState();
+      if (!state.paused) maybeHandoffCatchupToLive(state.currentTime);
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [playMode, streamStartTime]);
 
   const ensureRenderPipeline = useEffectEvent(() => {
     const canvas = canvasRef.current;
@@ -1039,6 +1099,7 @@ function VideoPlayerComponent({
       currentVideoTimeRef.current = time;
       clock.update(time);
       updateMediaSessionPosition();
+      maybeHandoffCatchupToLive(time);
     });
     p.on("ended", () => {
       if (slotPlayerRef(slotId).current === p && slotId === getActiveSlotId()) {
@@ -1111,6 +1172,8 @@ function VideoPlayerComponent({
   const loadActiveSlotSegments = useEffectEvent(
     (player: PlaybackBackend, slotId: SlotId, newSegments: PlayerSegment[]) => {
       clearSlotMediaInfo(slotId);
+      // 回看流不参与直播追帧/倍速校正，否则会破坏音画同步并造成额外抖动。
+      player.setLiveSync(playMode === "live");
       renderPipelineRef.current?.setSource(player.mediaElement);
       player.loadSegments(newSegments);
 
@@ -1246,6 +1309,7 @@ function VideoPlayerComponent({
     setIsLoading(true);
     setError(null);
     setWarning(null);
+    activeSegmentsContinuousRef.current = isContinuousCatchupSegments(newSegments);
 
     const isStreamSwitch =
       channel != null &&
@@ -1257,15 +1321,18 @@ function VideoPlayerComponent({
     }
     const activeVideo = slotVideoRef(activeId).current;
     const activeState = activePlayer.getState();
+    const catchupToLive = catchupToLiveTransitionRef.current;
+    catchupToLiveTransitionRef.current = false;
+    // 直播切台/回看节目切换、回看拖动，以及回看追上直播切回直播，都先在隐藏槽位预热：
+    // 旧画面继续播放到新流首帧就绪后再切换，避免黑屏与等待。
     const useSeamlessSwitch =
       !forceHardSwitch &&
       seamlessSwitch &&
       !isAnyPictureInPictureActive() &&
       hasStartedPlaybackRef.current &&
-      isStreamSwitch &&
-      playMode === "live" &&
       shouldAutoPlayRef.current &&
-      !activeState.paused;
+      !activeState.paused &&
+      ((playMode === "live" && (isStreamSwitch || catchupToLive)) || playMode === "catchup");
 
     if (channel) {
       prevStreamRef.current = { channelId: channel.id, sourceIndex: activeSourceIndex };
@@ -1302,9 +1369,12 @@ function VideoPlayerComponent({
       slotId: pendingId,
       player: pendingPlayer,
       startedAt: performance.now(),
+      continuous: isContinuousCatchupSegments(newSegments),
     };
     pendingTransitionRef.current = pendingTransition;
     clearSlotMediaInfo(pendingId);
+    // 预热的槽位可能是直播后端，加载回看前显式关闭直播追帧。
+    pendingPlayer.setLiveSync(playMode === "live");
     pendingPlayer.loadSegments(newSegments, { reuseMse: true });
     watchPendingFrames(pendingTransition);
 
@@ -1316,14 +1386,15 @@ function VideoPlayerComponent({
   });
 
   const scheduleRetryReload = useEffectEvent((newSegments: PlayerSegment[]) => {
-    handleLoadSegments(newSegments);
+    handleLoadSegments(newSegments, true);
   });
 
-  // 直播卡顿自愈（参考 tvgate 的“直播无数据看门狗”）：
-  // 直播模式下若播放器持续 12 秒既不前进也没有进入加载/暂停状态（例如上游断流、
-  // 连接僵死），自动按直播最新时间点重连一次，而不是一直停在最后一帧。
+  // 播放卡顿自愈（参考 tvgate 的“直播无数据看门狗”）：
+  // 播放器持续 12 秒既不前进也没有进入加载/暂停状态（例如上游断流、连接僵死），
+  // 自动从当前时间点重连一次，而不是一直停在最后一帧。直播重连到最新直播点，
+  // 回看则从当前播放位置重新拉流（连续流卡死时自动回退到分段回看）。
   const runStallRecovery = useEffectEvent(() => {
-    if (playMode !== "live" || error || isLoading) return;
+    if (error || isLoading) return;
     if (userPausedRef.current || document.visibilityState === "hidden") {
       stallWatchRef.current.lastAdvanceAt = performance.now();
       return;
@@ -1338,21 +1409,32 @@ function VideoPlayerComponent({
       return;
     }
     if (now - watch.lastAdvanceAt < LIVE_STALL_TIMEOUT_MS) return;
-    console.warn("Live playback stalled for", Math.round((now - watch.lastAdvanceAt) / 1000), "s, reconnecting...");
+    const stalledFor = Math.round((now - watch.lastAdvanceAt) / 1000);
+    console.warn(`${playMode === "live" ? "Live" : "Catchup"} playback stalled for ${stalledFor}s, reconnecting...`);
     watch.lastAdvanceAt = now;
     watch.lastTime = -1;
     isRetrySeekRef.current = true;
     setIsLoading(true);
-    onSeek?.(new Date(), true);
+    if (playMode === "live") {
+      onSeek?.(new Date(), true);
+    } else {
+      if (activeSegmentsContinuousRef.current) {
+        catchupContinuousFallbackRef.current = true;
+      }
+      const seekTime = mseToWallClock(currentVideoTimeRef.current, streamStartTime);
+      if (onSeek) {
+        skipNextSegmentsLoadRef.current = true;
+        onSeek(seekTime, false);
+      }
+    }
     scheduleRetryReload(getRetrySegments());
   });
 
   useEffect(() => {
-    if (playMode !== "live") return;
     stallWatchRef.current = { lastTime: -1, lastAdvanceAt: performance.now() };
     const timer = window.setInterval(() => runStallRecovery(), 2000);
     return () => window.clearInterval(timer);
-  }, [playMode]);
+  }, [playMode, streamStartTime]);
 
   useEffect(() => {
     return () => {
@@ -1979,12 +2061,12 @@ function VideoPlayerComponent({
       role="application"
       ref={playerSurfaceRef}
       className={clsx(
-        "player-performance-video-background dark @container-size/video relative flex aspect-video w-full min-h-0 items-center justify-center bg-[radial-gradient(circle_at_50%_35%,var(--player-video-glow)_0%,var(--player-video-mid)_58%,var(--player-video-edge)_100%)]",
+        "player-performance-video-background dark @container-size/video relative flex w-full min-h-0 items-center justify-center bg-[radial-gradient(circle_at_50%_35%,var(--player-video-glow)_0%,var(--player-video-mid)_58%,var(--player-video-edge)_100%)]",
         isDocumentPiP
-          ? "h-screen min-h-screen aspect-auto"
+          ? "h-screen min-h-screen"
           : isFullscreen
-            ? "aspect-auto h-full"
-            : "split:aspect-auto split:h-full",
+            ? "h-full"
+            : "aspect-video split:aspect-auto split:h-full",
         !showControls && "cursor-none",
       )}
       onPointerEnter={handlePointerHover}
@@ -2239,7 +2321,7 @@ function VideoPlayerComponent({
             channel={channel}
             currentProgram={currentProgram}
             epgPrograms={epgPrograms}
-            isLive={isLive}
+            isLive={playMode === "live" && isLive}
             onSeek={handleSeek}
             onScrubbingChange={handleScrubbingChange}
             locale={locale}

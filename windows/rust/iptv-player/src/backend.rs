@@ -1408,7 +1408,7 @@ table{{width:100%;border-collapse:collapse;font-size:14px}}td,th{{padding:9px 8p
 a.btn{{display:inline-block;background:#0891b2;color:white;text-decoration:none;padding:9px 16px;border-radius:10px;font-size:14px}}
 .k{{color:#7dd3fc}}</style></head><body>
 <div class="card"><h1>IPTV 桌面播放器 · 状态</h1><p><a class="btn" href="/">返回播放器</a></p>
-<p>服务端口：<span class="k">{port}</span> · 内置流媒体引擎：<span class="k">{eng}</span>（127.0.0.1:{ep}） · Rust 原生版 1.4.3 · 数据目录：<span class="k">{var}</span></p></div>
+<p>服务端口：<span class="k">{port}</span> · 内置流媒体引擎：<span class="k">{eng}</span>（127.0.0.1:{ep}） · Rust 原生版 1.5.0 · 数据目录：<span class="k">{var}</span></p></div>
 <div class="card"><table><thead><tr><th>播放源</th><th>频道</th><th>EPG</th><th>M3U 地址</th></tr></thead><tbody>{rows}</tbody></table></div>
 </body></html>"#, port = port, eng = if eng_running { "运行中" } else { "未运行" }, ep = backend.inner.engine.port, var = html_escape(&backend.inner.var_dir.display().to_string()));
     let _ = respond_raw(req, 200, "text/html; charset=utf-8", html.into_bytes(), "no-cache");
@@ -1461,7 +1461,7 @@ fn handle_api(mut req: Request, backend: Backend, pathname: &str) -> bool {
 
     if pathname == "/api/health" && method == "GET" {
         let body = json!({
-            "ok": true, "service": "iptv-webplayer", "platform": std::env::consts::OS, "version": "1.4.3",
+            "ok": true, "service": "iptv-webplayer", "platform": std::env::consts::OS, "version": "1.5.0",
             "pid": std::process::id(), "port": inner.current_port.load(Ordering::Relaxed),
             "uptime": inner.started.elapsed().as_secs(),
             "engine": { "running": inner.engine.running(), "port": inner.engine.port }

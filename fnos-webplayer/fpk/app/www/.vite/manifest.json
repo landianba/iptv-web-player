@@ -1,0 +1,38 @@
+{
+  "_use-theme-BA0FJXAv.css": {
+    "file": "assets/use-theme-BA0FJXAv.css",
+    "src": "_use-theme-BA0FJXAv.css"
+  },
+  "_use-theme-BQJL61nP.js": {
+    "file": "assets/use-theme-BQJL61nP.js",
+    "name": "use-theme",
+    "css": [
+      "assets/use-theme-BA0FJXAv.css"
+    ]
+  },
+  "player.html": {
+    "file": "assets/player-D7_v5RcL.js",
+    "name": "player",
+    "src": "player.html",
+    "isEntry": true,
+    "imports": [
+      "_use-theme-BQJL61nP.js"
+    ],
+    "assets": [
+      "assets/mp2_decoder-CMFklPnV.wasm"
+    ]
+  },
+  "src/playback-engine/wasm/minimp3/mp2_decoder.wasm": {
+    "file": "assets/mp2_decoder-CMFklPnV.wasm",
+    "src": "src/playback-engine/wasm/minimp3/mp2_decoder.wasm"
+  },
+  "status.html": {
+    "file": "assets/status-Bo-dwuaM.js",
+    "name": "status",
+    "src": "status.html",
+    "isEntry": true,
+    "imports": [
+      "_use-theme-BQJL61nP.js"
+    ]
+  }
+}

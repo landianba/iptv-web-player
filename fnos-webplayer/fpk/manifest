@@ -1,5 +1,5 @@
 appname               = iptv-webplayer
-version               = 1.3.0
+version               = 1.5.0
 display_name          = ${common.displayName}
 desc                  = ${common.desc}
 platform              = x86

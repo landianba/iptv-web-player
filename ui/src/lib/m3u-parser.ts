@@ -1,7 +1,12 @@
 import type { PlayerSegment } from "../playback-engine";
 import type { Channel, M3UMetadata, Source } from "../types/player";
 import { buildCatchupUrl } from "./catchup-url";
-import { type CatchupProgramBound, clampCatchupStartTime, planCatchupSegmentWindows } from "./catchup-windows";
+import {
+  CATCHUP_FUTURE_HORIZON_MS,
+  type CatchupProgramBound,
+  clampCatchupStartTime,
+  planCatchupSegmentWindows,
+} from "./catchup-windows";
 import { toPlaylistRelativePath } from "./url";
 
 export { buildCatchupUrl } from "./catchup-url";
@@ -231,6 +236,14 @@ const CATCHUP_SEGMENT_OVERLAP_MS = 1_000;
 
 export interface CatchupSegmentOptions {
   overlapMs?: number;
+  /**
+   * Play the whole catchup session as one continuous playseek window from the requested
+   * start through the future horizon, instead of splitting on EPG programme boundaries.
+   * A single RTSP request keeps playing across programmes and past the live edge, which
+   * removes the reconnect/stall at every programme boundary. Defaults to true; set false
+   * to fall back to the segmented plan for upstreams that reject future window ends.
+   */
+  continuous?: boolean;
   /** EPG programmes for the channel; windows split on their start/end times when present. */
   programs?: readonly CatchupProgramBound[];
   /** Override wall clock (tests). */
@@ -255,6 +268,19 @@ export function buildCatchupSegments(
   const now = options.now ?? new Date();
   const startTime = clampCatchupStartTime(startTimeArg, now);
   const segments: PlayerSegment[] = [];
+
+  if (options.continuous !== false) {
+    const endTime = new Date(now.getTime() + CATCHUP_FUTURE_HORIZON_MS);
+    if (endTime.getTime() > startTime.getTime()) {
+      return [
+        {
+          duration: (endTime.getTime() - startTime.getTime()) / 1000,
+          url: buildCatchupUrl(source, startTime, endTime, now),
+        },
+      ];
+    }
+  }
+
   const overlapMs = Math.max(0, options.overlapMs ?? CATCHUP_SEGMENT_OVERLAP_MS);
 
   const buildOverlappedSegmentUrl = (segmentStartTime: Date, segmentEndTime: Date): string => {

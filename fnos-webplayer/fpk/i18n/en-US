@@ -1,7 +1,7 @@
 [common]
 displayName = "IPTV Web Player"
 desc = "A web live-TV player powered by the rtp2httpd engine. Add multiple M3U sources with their own names (e.g. Telecom IPTV, Mobile IPTV) and switch between them in the player, import EPG guides, automatic RTSP unicast catch-up (playseek) for Telecom sources, change the access port, choose from 6 built-in color themes, with channel groups, search, catchup and multicast/RTSP-to-HTTP support."
-changelog = "1.3.0: faster channel switching (4K zap optimization: worker prewarm, MSE/decoder session reuse and timeline continuation), fixed reuse-path errors and improved stability, version number shown in UI."
+changelog = "1.5.0: sync upstream rtp2httpd 3.19.0 (fullscreen sidebar layout fix, status SSE queue fix, cast fixes); catchup uses one continuous stream across programmes without reconnecting; seamless dual-slot switching for entering catchup, switching programmes and returning to live; stall watchdog for catchup and automatic fallback when a continuous window is rejected."
 maintainer = "landianba"
 distributor = "landianba"
 

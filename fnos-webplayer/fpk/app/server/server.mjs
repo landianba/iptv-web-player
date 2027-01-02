@@ -19,7 +19,7 @@ import zlib from "node:zlib";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
-const APP_VERSION = "1.3.0";
+const APP_VERSION = "1.5.0";
 const SERVER_DIR = path.dirname(fileURLToPath(import.meta.url));
 const APP_ROOT = process.env.IPTVWP_APP || path.resolve(SERVER_DIR, "..");
 const WWW_DIR = process.env.IPTVWP_WWW || path.join(APP_ROOT, "www");

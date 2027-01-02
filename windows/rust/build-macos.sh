@@ -8,7 +8,7 @@ PROJ="$HERE/iptv-player"
 DIST="$ROOT/dist"
 APP_NAME="IPTV播放器.app"
 APP="$DIST/macos/$APP_NAME"
-VERSION="1.4.3"
+VERSION="1.5.0"
 ARCH="${IPTV_ARCH:-arm64}"
 DMG="$DIST/IPTVPlayer-macOS-${ARCH}-${VERSION}.dmg"
 
